@@ -26,7 +26,7 @@ assumptions so a mismatch fails loudly at elaboration.
 """
 
 from migen import *
-from migen.genlib.fifo import SyncFIFO
+from migen.genlib.fifo import SyncFIFOBuffered
 
 from litex.gen import *
 
@@ -136,7 +136,10 @@ class LiteDRAMWriteCapture(LiteXModule):
             (s1_addr >= self.base.storage) &
             ((self.bound.storage == 0) | (s1_addr < self.bound.storage)))
 
-        fifo = ResetInserter()(SyncFIFO(recbits, fifo_depth))
+        # SyncFIFOBuffered reads its memory synchronously, so it maps to block RAM (a plain
+        # SyncFIFO reads asynchronously and would be built from ~48k LUTs for this depth). One extra
+        # cycle of read latency, which does not matter for a passive recorder.
+        fifo = ResetInserter()(SyncFIFOBuffered(recbits, fifo_depth))
         self.submodules.fifo = fifo
         push = Signal()
         self.comb += [

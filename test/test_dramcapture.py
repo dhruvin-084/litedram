@@ -53,9 +53,12 @@ class TestWriteCapture(unittest.TestCase):
             for step in script:
                 yield from drive(*step); yield
             yield from drive("nop", 0, 0, 0, 0, 0); yield
-            yield f.enable.eq(0); yield
+            yield f.enable.eq(0)
+            # Let the (pipelined, buffered) FIFO flush before draining.
+            for _ in range(8):
+                yield
             # Drain the FIFO.
-            for _ in range(200):
+            for _ in range(400):
                 if not (yield dut.status.fields.readable):
                     break
                 lo = (yield dut.rd_lo.status)
