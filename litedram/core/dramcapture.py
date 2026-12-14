@@ -93,44 +93,55 @@ class LiteDRAMWriteCapture(LiteXModule):
         enable  = self.control.fields.enable
         nbanks  = 2**bankbits
 
+        # The capture is a passive recorder, so latency is free: the write-record path is pipelined
+        # (decode+row-mux+address -> register -> window+FIFO) to keep each stage short and meet
+        # timing. Throughput stays one record per cycle.
+
         # Command decode (active-low, as on the bus). --------------------------------------------
         cs  = Signal(); ras = Signal(); cas = Signal(); we = Signal()
         self.comb += [
             cs.eq(~p.cs_n[0] if len(p.cs_n) == 1 else (p.cs_n != (2**len(p.cs_n) - 1))),
             ras.eq(~p.ras_n), cas.eq(~p.cas_n), we.eq(~p.we_n),
         ]
-        is_act = Signal(); is_wr = Signal()
+        is_act = Signal(); is_wr = Signal(); col = Signal(colbits)
         self.comb += [
             is_act.eq(cs &  ras & ~cas & ~we),
             is_wr.eq( cs & ~ras &  cas &  we & p.wrdata_en),
+            col.eq(p.address[:colbits]),
         ]
 
         # Per-bank open-row tracking. ------------------------------------------------------------
         open_row = Array(Signal(rowbits, reset_less=True) for _ in range(nbanks))
         self.sync += If(is_act, open_row[p.bank].eq(p.address[:rowbits]))
 
-        # Full word address of this write (ROW_BANK_COL). ----------------------------------------
-        col  = Signal(colbits)
-        addr = Signal(addrbits)
-        self.comb += [
-            col.eq(p.address[:colbits]),
-            addr.eq((open_row[p.bank] << (bankbits + colbits)) | (p.bank << colbits) | col),
+        # Stage 1: form the full word address (ROW_BANK_COL) and register it with data/mask/valid.
+        # This puts the open-row mux and the address OR into their own pipeline stage.
+        addr_comb = Signal(addrbits)
+        self.comb += addr_comb.eq(
+            (open_row[p.bank] << (bankbits + colbits)) | (p.bank << colbits) | col)
+        s1_valid = Signal()
+        s1_addr  = Signal(addrbits)
+        s1_data  = Signal(databits)
+        s1_mask  = Signal(maskbits)
+        self.sync += [
+            s1_valid.eq(enable & is_wr),
+            s1_addr.eq(addr_comb),
+            s1_data.eq(p.wrdata),
+            s1_mask.eq(p.wrdata_mask),
         ]
 
-        # Address-range filter. ------------------------------------------------------------------
+        # Stage 2: address-range filter and FIFO push. -------------------------------------------
         in_window = Signal()
         self.comb += in_window.eq(
-            (addr >= self.base.storage) &
-            ((self.bound.storage == 0) | (addr < self.bound.storage)))
+            (s1_addr >= self.base.storage) &
+            ((self.bound.storage == 0) | (s1_addr < self.bound.storage)))
 
-        # FIFO. ----------------------------------------------------------------------------------
         fifo = ResetInserter()(SyncFIFO(recbits, fifo_depth))
         self.submodules.fifo = fifo
-        record = Cat(addr, p.wrdata, p.wrdata_mask)
-        push   = Signal()
+        push = Signal()
         self.comb += [
-            push.eq(enable & is_wr & in_window),
-            fifo.din.eq(record),
+            push.eq(s1_valid & in_window),
+            fifo.din.eq(Cat(s1_addr, s1_data, s1_mask)),
             fifo.we.eq(push),
             fifo.reset.eq(self.control.fields.reset),
         ]
