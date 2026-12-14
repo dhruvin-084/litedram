@@ -149,6 +149,56 @@ class TestWriteCapture(unittest.TestCase):
         self.assertEqual(drp, 0)
         self.assertEqual(recs, [(word_addr(0x0001, 1, 0x000), 0x1234, 0)])
 
+    def test_stream_drain(self):
+        # with_stream=True: records come out of the stream endpoint instead of the CSR rd path.
+        geom = GeomSettings(bankbits=BANKBITS, rowbits=ROWBITS, colbits=COLBITS)
+        d    = dfi.Interface(addressbits=max(ROWBITS, COLBITS), bankbits=BANKBITS, nranks=1, databits=16, nphases=1)
+        dut  = LiteDRAMWriteCapture(d, geom, address_align=0, fifo_depth=64, with_stream=True)
+        recs = []
+
+        def drive(cmd, bank, addr, wrdata, wren, mask):
+            cs_n, ras_n, cas_n, we_n = CMD[cmd]
+            p = d.phases[0]
+            yield p.cs_n.eq(cs_n); yield p.ras_n.eq(ras_n); yield p.cas_n.eq(cas_n); yield p.we_n.eq(we_n)
+            yield p.bank.eq(bank); yield p.address.eq(addr)
+            yield p.wrdata.eq(wrdata); yield p.wrdata_en.eq(wren); yield p.wrdata_mask.eq(mask)
+
+        def gen():
+            f = dut.control.fields
+            yield dut.base.storage.eq(0); yield dut.bound.storage.eq(0)
+            yield f.reset.eq(1); yield
+            yield f.reset.eq(0); yield f.enable.eq(1)
+            for step in [
+                ("act", 1, 0x0001, 0, 0, 0),
+                ("wr",  1, 0x010, 0xbeef, 1, 0),
+                ("wr",  1, 0x011, 0xf00d, 1, 0),
+                ("wr",  1, 0x012, 0x0bad, 1, 0b10),
+            ]:
+                yield from drive(*step); yield
+            yield from drive("nop", 0, 0, 0, 0, 0); yield
+            yield f.enable.eq(0)
+            for _ in range(8): yield
+            # Drain via the stream endpoint: read the head, pulse ready one cycle to pop, settle.
+            for _ in range(400):
+                if (yield dut.source.valid):
+                    rec = (yield dut.source.record)
+                    a = rec & ((1 << (BANKBITS + ROWBITS + COLBITS)) - 1)
+                    dta = (rec >> (BANKBITS + ROWBITS + COLBITS)) & 0xffff
+                    msk = (rec >> (BANKBITS + ROWBITS + COLBITS + 16)) & 0x3
+                    recs.append((a, dta, msk))
+                    yield dut.source.ready.eq(1); yield; yield dut.source.ready.eq(0); yield
+                else:
+                    yield
+                    if len(recs) >= 3:
+                        break
+
+        run_simulation(dut, gen())
+        self.assertEqual(recs, [
+            (word_addr(0x0001, 1, 0x010), 0xbeef, 0),
+            (word_addr(0x0001, 1, 0x011), 0xf00d, 0),
+            (word_addr(0x0001, 1, 0x012), 0x0bad, 0b10),
+        ])
+
     def test_overflow(self):
         # More in-window writes than the FIFO can hold -> overflow flag set.
         script = [("act", 0, 0x0000, 0, 0, 0)]

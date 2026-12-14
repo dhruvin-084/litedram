@@ -33,6 +33,7 @@ from migen.genlib.fifo import SyncFIFOBuffered
 from litex.gen import *
 
 from litex.soc.interconnect.csr import *
+from litex.soc.interconnect import stream
 
 # Write Capture ------------------------------------------------------------------------------------
 
@@ -60,7 +61,7 @@ class LiteDRAMWriteCapture(LiteXModule):
     rd_lo, rd_hi : the record at the head of the FIFO (addr|data|mask packed, low/high 32 bits).
     rd_next  : pulse to drop the head and advance to the next record.
     """
-    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=16384):
+    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=16384, with_stream=False):
         bankbits = geom_settings.bankbits
         rowbits  = geom_settings.rowbits
         colbits  = geom_settings.colbits
@@ -72,6 +73,18 @@ class LiteDRAMWriteCapture(LiteXModule):
         databits = len(dfi.phases[0].wrdata)
         maskbits = len(dfi.phases[0].wrdata_mask)
         recbits  = addrbits + databits + maskbits
+        self.addrbits = addrbits
+        self.databits = databits
+        self.maskbits = maskbits
+        self.recbits  = recbits
+        # Record stream output for an autonomous hardware drain (no CPU). One endpoint field holds
+        # the packed record; the sequencer reads live level/dropped/overflow to pace bursts and to
+        # write loss metadata. Enabled only when with_stream, so the CSR-drained path is unchanged.
+        if with_stream:
+            self.source = stream.Endpoint([("record", recbits)])
+        self.level_sig    = Signal(max=fifo_depth + 2)
+        self.dropped_sig  = Signal(32)
+        self.overflow_sig = Signal()
 
         self.control = CSRStorage(fields=[
             CSRField("enable", size=1, offset=0, description="Capture writes while set."),
@@ -179,5 +192,18 @@ class LiteDRAMWriteCapture(LiteXModule):
             self.status.fields.level.eq(fifo.level),
             self.rd_lo.status.eq(fifo.dout[:32]),
             self.rd_hi.status.eq(fifo.dout[32:]),
-            fifo.re.eq(self.rd_next.re & fifo.readable),
+            # Live signals for a hardware drain sequencer.
+            self.level_sig.eq(fifo.level),
+            self.dropped_sig.eq(dropped),
+            self.overflow_sig.eq(overflow),
         ]
+        if with_stream:
+            # Stream drains the FIFO (first-word-fall-through): record valid when readable, popped
+            # when accepted. The CSR rd_lo/rd_hi mirror still reads the head (harmless).
+            self.comb += [
+                self.source.valid.eq(fifo.readable),
+                self.source.record.eq(fifo.dout),
+                fifo.re.eq(self.source.valid & self.source.ready),
+            ]
+        else:
+            self.comb += fifo.re.eq(self.rd_next.re & fifo.readable)
