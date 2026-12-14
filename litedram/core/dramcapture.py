@@ -16,8 +16,10 @@ each captured record is already a self-contained (addr, data, mask) triple:
     addr = (open_row[bank] << (bankbits + colbits)) | (bank << colbits) | column   (ROW_BANK_COL)
 
 Records go into a FIFO that software drains. An address-range filter keeps only writes into the
-region of interest, and an overflow flag marks any dropped record (a dropped write means a wrong
-reconstruction, so software must check it reads 0).
+region of interest. An overflow flag marks that any record was dropped and a `dropped` counter
+counts how many: a dropped write is a hole in the reconstruction, so for a complete image software
+must check that dropped reads 0. For an overflow-tolerant sink (e.g. an SD card that cannot always
+keep up) software instead records the running `dropped` value so the loss is visible offline.
 
 Scope: implemented for SDR geometry (address_align == 0, colbits <= 10, nphases == 1), which is the
 ULX3S IS42S16160 at SDRAM rate 1:1. DDR / rate 1:2 need the burst-align and A10-skip handling of
@@ -54,10 +56,11 @@ class LiteDRAMWriteCapture(LiteXModule):
     base, bound : only writes with base <= addr < bound are captured (word addresses). bound==0
         means "no upper limit".
     status   : overflow (a record was dropped), readable (FIFO not empty), level (records waiting).
+    dropped  : number of records dropped because the FIFO was full (cleared by reset).
     rd_lo, rd_hi : the record at the head of the FIFO (addr|data|mask packed, low/high 32 bits).
     rd_next  : pulse to drop the head and advance to the next record.
     """
-    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=8192):
+    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=16384):
         bankbits = geom_settings.bankbits
         rowbits  = geom_settings.rowbits
         colbits  = geom_settings.colbits
@@ -81,6 +84,7 @@ class LiteDRAMWriteCapture(LiteXModule):
             CSRField("readable", size=1, description="A record is available to read."),
             CSRField("level",    size=16, description="Records waiting in the FIFO."),
         ])
+        self.dropped = CSRStatus(32, description="Records dropped because the FIFO was full (cleared by reset).")
         self.rd_lo   = CSRStatus(32, description="Head record, low 32 bits (addr in [0+], then data, mask).")
         self.rd_hi   = CSRStatus(32, description="Head record, high 32 bits.")
         self.rd_next = CSR()  # pulse: pop the head record
@@ -149,19 +153,28 @@ class LiteDRAMWriteCapture(LiteXModule):
             fifo.reset.eq(self.control.fields.reset),
         ]
 
-        # Overflow: a push that could not be accepted. -------------------------------------------
+        # Overflow: a push that could not be accepted. A sticky flag says "some record was lost";
+        # the dropped counter says how many, so the loss is quantifiable from a stored capture. The
+        # counter saturates rather than wraps, so a huge overrun still reads as "many", not a small
+        # wrapped value.
         overflow = Signal()
+        dropped  = Signal(32)
+        drop     = Signal()
+        self.comb += drop.eq(push & ~fifo.writable)
         self.sync += [
             If(self.control.fields.reset,
-                overflow.eq(0)
-            ).Elif(push & ~fifo.writable,
-                overflow.eq(1)
+                overflow.eq(0),
+                dropped.eq(0),
+            ).Elif(drop,
+                overflow.eq(1),
+                If(dropped != (2**32 - 1), dropped.eq(dropped + 1)),
             ),
         ]
 
         # Read side. -----------------------------------------------------------------------------
         self.comb += [
             self.status.fields.overflow.eq(overflow),
+            self.dropped.status.eq(dropped),
             self.status.fields.readable.eq(fifo.readable),
             self.status.fields.level.eq(fifo.level),
             self.rd_lo.status.eq(fifo.dout[:32]),
