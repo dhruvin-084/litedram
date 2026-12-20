@@ -35,6 +35,153 @@ from litex.gen import *
 from litex.soc.interconnect.csr import *
 from litex.soc.interconnect import stream
 
+# Run Packing --------------------------------------------------------------------------------------
+#
+# Memory writes mostly come in runs of consecutive addresses (cache line write-backs), so repeating
+# the address in every record wastes most of the space. With with_pack, the capture stores 64-bit
+# words, tagged in bits [62:64]:
+#
+#   tag 0, RAW  : addr[0:24]  data[24:40]  mask[40:42]         one write (same layout as unpacked)
+#   tag 1, START: addr[0:24]  data0[24:40] data1[40:56]        count[56:58] = 1..2 writes
+#   tag 2, CONT : data0[0:16] data1[16:32] data2[32:48]        count[56:58] = 1..3 writes, at the
+#                 addresses that follow the last write of the previous START/CONT word
+#
+# START/CONT only hold full (unmasked) writes. An 8-write run takes 3 words instead of 8. When a word
+# is dropped (FIFO full) the next one is never a CONT, so a loss cannot shift later addresses.
+
+TAG_RAW   = 0
+TAG_START = 1
+TAG_CONT  = 2
+
+def decode_records(words):
+    """Decode 64-bit capture words into a list of (addr, data, mask). Pad words (mask 0b11) are
+    skipped. Works for both unpacked and packed captures."""
+    writes    = []
+    next_addr = None
+    for w in words:
+        tag   = (w >> 62) & 0x3
+        count = (w >> 56) & 0x3
+        if tag == TAG_RAW:
+            mask = (w >> 40) & 0x3
+            if mask != 0x3:
+                writes.append((w & 0xffffff, (w >> 24) & 0xffff, mask))
+                next_addr = None
+        elif tag == TAG_START:
+            assert 1 <= count <= 2
+            next_addr = w & 0xffffff
+            for i in range(count):
+                writes.append((next_addr, (w >> (24 + 16*i)) & 0xffff, 0))
+                next_addr += 1
+        elif tag == TAG_CONT:
+            assert next_addr is not None, "CONT word without a preceding START/CONT"
+            assert 1 <= count <= 3
+            for i in range(count):
+                writes.append((next_addr, (w >> (16*i)) & 0xffff, 0))
+                next_addr += 1
+        else:
+            raise ValueError(f"unknown capture word tag: 0x{w:016x}")
+    return writes
+
+class _RunPacker(LiteXModule):
+    """Merge a stream of writes into tagged words (see above), at up to one write per cycle.
+
+    `space` tells whether an emitted word will fit; if not, it is dropped and `drop_count` writes
+    are reported lost. An unfinished word is emitted after `idle_cycles` without a write.
+    """
+    WIDTH = 60 # Bits stored: 58 payload/count bits + 2 tag bits (expanded to 64 by `expand`).
+
+    def __init__(self, idle_cycles=64):
+        self.reset    = Signal()
+        self.enable   = Signal() # 0: every write is emitted as a RAW word.
+        self.in_valid = Signal()
+        self.in_addr  = Signal(24)
+        self.in_data  = Signal(16)
+        self.in_mask  = Signal(2)
+        self.space    = Signal()
+
+        self.out_valid  = Signal()
+        self.out_word   = Signal(self.WIDTH)
+        self.drop       = Signal()
+        self.drop_count = Signal(2)
+        self.pending    = Signal() # A word is being assembled (not emitted yet).
+
+        # # #
+
+        tag       = Signal(2)
+        count     = Signal(2)
+        payload   = Signal(56)
+        chain     = Signal()   # The last write can be continued by a CONT word.
+        next_addr = Signal(24)
+        idle      = Signal(max=idle_cycles + 1)
+
+        packable = Signal()
+        follows  = Signal()
+        append   = Signal()
+        emit     = Signal()
+        timeout  = Signal()
+        self.comb += [
+            timeout.eq(idle == idle_cycles),
+            packable.eq(self.enable & (self.in_mask == 0)),
+            follows.eq(packable & chain & (self.in_addr == next_addr)),
+            append.eq(self.pending & ~timeout & follows & ( # Not while the word is leaving.
+                ((tag == TAG_START) & (count < 2)) |
+                ((tag == TAG_CONT)  & (count < 3)))),
+            emit.eq(self.pending & ((self.in_valid & ~append) | timeout)),
+            self.out_valid.eq(emit & self.space),
+            self.out_word.eq(Cat(payload, count, tag)),
+            self.drop.eq(emit & ~self.space),
+            self.drop_count.eq(count),
+        ]
+        self.sync += [
+            If(emit,
+                self.pending.eq(0),
+                If(self.drop, chain.eq(0)),
+            ),
+            If(self.in_valid,
+                idle.eq(0),
+                next_addr.eq(self.in_addr + 1),
+                chain.eq(packable),
+                If(append,
+                    count.eq(count + 1),
+                    If(tag == TAG_START,
+                        payload[40:56].eq(self.in_data),
+                    ).Elif(count == 1,
+                        payload[16:32].eq(self.in_data),
+                    ).Else(
+                        payload[32:48].eq(self.in_data),
+                    )
+                ).Else(
+                    self.pending.eq(1),
+                    count.eq(1),
+                    If(follows & ~self.drop,
+                        tag.eq(TAG_CONT),
+                        payload.eq(self.in_data),
+                    ).Elif(packable,
+                        tag.eq(TAG_START),
+                        payload.eq(Cat(self.in_addr, self.in_data)),
+                    ).Else(
+                        tag.eq(TAG_RAW),
+                        payload.eq(Cat(self.in_addr, self.in_data, self.in_mask)),
+                    )
+                )
+            ).Elif(self.pending & ~emit,
+                idle.eq(idle + 1),
+            ).Else(
+                idle.eq(0),
+            ),
+            If(self.reset,
+                self.pending.eq(0),
+                chain.eq(0),
+                idle.eq(0),
+            ),
+        ]
+
+    @staticmethod
+    def expand(word):
+        """Stored word -> 64-bit capture word. The count is only defined for tagged words."""
+        tag = word[58:60]
+        return Cat(word[:56], Mux(tag == TAG_RAW, 0, word[56:58]), C(0, 4), tag)
+
 # Write Capture ------------------------------------------------------------------------------------
 
 class LiteDRAMWriteCapture(LiteXModule):
@@ -49,7 +196,10 @@ class LiteDRAMWriteCapture(LiteXModule):
     address_align : int
         Burst alignment (log2 of burst length); 0 for SDR.
     fifo_depth : int
-        Records held on chip.
+        Records (words with with_pack) held on chip.
+    with_pack : bool
+        Store tagged 64-bit words that can hold several consecutive writes (see Run Packing). Adds
+        the `pack` CSR (0 = one write per word) and the `limit` CSR (usable FIFO depth).
 
     CSRs
     ----
@@ -61,7 +211,7 @@ class LiteDRAMWriteCapture(LiteXModule):
     rd_lo, rd_hi : the record at the head of the FIFO (addr|data|mask packed, low/high 32 bits).
     rd_next  : pulse to drop the head and advance to the next record.
     """
-    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=16384, with_stream=False):
+    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=16384, with_stream=False, with_pack=False):
         bankbits = geom_settings.bankbits
         rowbits  = geom_settings.rowbits
         colbits  = geom_settings.colbits
@@ -73,6 +223,10 @@ class LiteDRAMWriteCapture(LiteXModule):
         databits = len(dfi.phases[0].wrdata)
         maskbits = len(dfi.phases[0].wrdata_mask)
         recbits  = addrbits + databits + maskbits
+        if with_pack:
+            assert (addrbits, databits, maskbits) == (24, 16, 2), "with_pack: 24-bit word address, 16-bit data only"
+            assert fifo_depth < 2**16 - 4
+            recbits = 64
         self.addrbits = addrbits
         self.databits = databits
         self.maskbits = maskbits
@@ -82,7 +236,7 @@ class LiteDRAMWriteCapture(LiteXModule):
         # write loss metadata. Enabled only when with_stream, so the CSR-drained path is unchanged.
         if with_stream:
             self.source = stream.Endpoint([("record", recbits)])
-        self.level_sig    = Signal(max=fifo_depth + 2)
+        self.level_sig    = Signal(max=fifo_depth + 4)
         self.dropped_sig  = Signal(32)
         self.overflow_sig = Signal()
 
@@ -103,6 +257,11 @@ class LiteDRAMWriteCapture(LiteXModule):
         self.rd_next = CSR()  # pulse: pop the head record
         self.geom    = CSRStatus(32, reset=(bankbits << 16) | (rowbits << 8) | colbits,
             description="Geometry: bankbits<<16 | rowbits<<8 | colbits.")
+
+        if with_pack:
+            self.pack  = CSRStorage(1, reset=0, description="1 = pack runs of consecutive writes.")
+            self.limit = CSRStorage(16, reset=fifo_depth, description="Usable FIFO depth in words "
+                "(capped to the built depth); a few words less are usable in practice.")
 
         # # #
 
@@ -156,31 +315,68 @@ class LiteDRAMWriteCapture(LiteXModule):
         # SyncFIFOBuffered reads its memory synchronously, so it maps to block RAM (a plain
         # SyncFIFO reads asynchronously and would be built from ~48k LUTs for this depth). One extra
         # cycle of read latency, which does not matter for a passive recorder.
-        fifo = ResetInserter()(SyncFIFOBuffered(recbits, fifo_depth))
+        fifo = ResetInserter()(SyncFIFOBuffered(_RunPacker.WIDTH if with_pack else recbits, fifo_depth))
         self.submodules.fifo = fifo
         push = Signal()
         self.comb += [
             push.eq(s1_valid & in_window),
-            fifo.din.eq(Cat(s1_addr, s1_data, s1_mask)),
-            fifo.we.eq(push),
             fifo.reset.eq(self.control.fields.reset),
         ]
+        drop       = Signal()
+        drop_count = Signal(2)
+        if with_pack:
+            self.packer = packer = _RunPacker()
+            # `space` is registered and the packed word takes one more cycle to reach the FIFO, so it
+            # keeps a margin for the words in flight: a word accepted here always fits.
+            margin = 4
+            word_valid = Signal()
+            word       = Signal(_RunPacker.WIDTH)
+            self.comb += [
+                packer.reset.eq(self.control.fields.reset),
+                packer.enable.eq(self.pack.storage),
+                # Fully masked writes change nothing in memory (and mask 0b11 marks padding).
+                packer.in_valid.eq(push & (s1_mask != 0b11)),
+                packer.in_addr.eq(s1_addr),
+                packer.in_data.eq(s1_data),
+                packer.in_mask.eq(s1_mask),
+                drop.eq(packer.drop),
+                drop_count.eq(packer.drop_count),
+                fifo.we.eq(word_valid),
+                fifo.din.eq(word),
+            ]
+            self.sync += [
+                packer.space.eq(
+                    ((fifo.level + margin) <= self.limit.storage) &
+                    ((fifo.level + margin) <= fifo_depth)),
+                word_valid.eq(packer.out_valid & ~self.control.fields.reset),
+                word.eq(packer.out_word),
+            ]
+            head  = _RunPacker.expand(fifo.dout)
+            # Words still in the pipeline count as waiting, so a drain cannot stop before them.
+            level = fifo.level + word_valid + packer.pending
+        else:
+            self.comb += [
+                fifo.din.eq(Cat(s1_addr, s1_data, s1_mask)),
+                fifo.we.eq(push),
+                drop.eq(push & ~fifo.writable),
+                drop_count.eq(1),
+            ]
+            head  = fifo.dout
+            level = fifo.level
 
         # Overflow: a push that could not be accepted. A sticky flag says "some record was lost";
-        # the dropped counter says how many, so the loss is quantifiable from a stored capture. The
-        # counter saturates rather than wraps, so a huge overrun still reads as "many", not a small
-        # wrapped value.
+        # the dropped counter says how many writes, so the loss is quantifiable from a stored capture.
+        # The counter saturates rather than wraps, so a huge overrun still reads as "many", not a
+        # small wrapped value.
         overflow = Signal()
         dropped  = Signal(32)
-        drop     = Signal()
-        self.comb += drop.eq(push & ~fifo.writable)
         self.sync += [
             If(self.control.fields.reset,
                 overflow.eq(0),
                 dropped.eq(0),
             ).Elif(drop,
                 overflow.eq(1),
-                If(dropped != (2**32 - 1), dropped.eq(dropped + 1)),
+                If(dropped < (2**32 - 4), dropped.eq(dropped + drop_count)),
             ),
         ]
 
@@ -189,11 +385,11 @@ class LiteDRAMWriteCapture(LiteXModule):
             self.status.fields.overflow.eq(overflow),
             self.dropped.status.eq(dropped),
             self.status.fields.readable.eq(fifo.readable),
-            self.status.fields.level.eq(fifo.level),
-            self.rd_lo.status.eq(fifo.dout[:32]),
-            self.rd_hi.status.eq(fifo.dout[32:]),
+            self.status.fields.level.eq(level),
+            self.rd_lo.status.eq(head[:32]),
+            self.rd_hi.status.eq(head[32:]),
             # Live signals for a hardware drain sequencer.
-            self.level_sig.eq(fifo.level),
+            self.level_sig.eq(level),
             self.dropped_sig.eq(dropped),
             self.overflow_sig.eq(overflow),
         ]
@@ -202,7 +398,7 @@ class LiteDRAMWriteCapture(LiteXModule):
             # when accepted. The CSR rd_lo/rd_hi mirror still reads the head (harmless).
             self.comb += [
                 self.source.valid.eq(fifo.readable),
-                self.source.record.eq(fifo.dout),
+                self.source.record.eq(head),
                 fifo.re.eq(self.source.valid & self.source.ready),
             ]
         else:

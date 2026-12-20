@@ -3,13 +3,14 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
+import random
 import unittest
 
 from migen import *
 
 from litedram.phy import dfi
 from litedram.common import GeomSettings
-from litedram.core.dramcapture import LiteDRAMWriteCapture
+from litedram.core.dramcapture import LiteDRAMWriteCapture, decode_records
 
 # (cs_n, ras_n, cas_n, we_n), active low.
 CMD = {
@@ -213,6 +214,120 @@ class TestWriteCapture(unittest.TestCase):
         # Records retained never exceed the FIFO capacity (depth + the 1-entry output buffer of
         # SyncFIFOBuffered).
         self.assertLessEqual(len(recs), 65)
+
+    def packed_capture(self, writes, pack=1, fifo_depth=64, limit=None, ready_rate=1.0, seed=1):
+        """Feed `writes` = [(addr, data, mask) or None (idle cycle)] one per cycle (opening rows as
+        needed) while draining the stream with the given duty cycle. Returns (words, dropped)."""
+        rng  = random.Random(seed)
+        geom = GeomSettings(bankbits=BANKBITS, rowbits=ROWBITS, colbits=COLBITS)
+        d    = dfi.Interface(addressbits=max(ROWBITS, COLBITS), bankbits=BANKBITS, nranks=1, databits=16, nphases=1)
+        dut  = LiteDRAMWriteCapture(d, geom, fifo_depth=fifo_depth, with_stream=True, with_pack=True)
+        words, dropped, done = [], [0], [False]
+
+        def drive():
+            p, f = d.phases[0], dut.control.fields
+            yield p.cs_n.eq(1)
+            yield dut.pack.storage.eq(pack)
+            if limit is not None:
+                yield dut.limit.storage.eq(limit)
+            yield f.reset.eq(1); yield
+            yield f.reset.eq(0); yield f.enable.eq(1); yield; yield
+            rows = {}
+            for w in writes:
+                if w is None:
+                    yield p.cs_n.eq(1); yield
+                    continue
+                addr, data, mask = w
+                col  = addr & (2**COLBITS - 1)
+                bank = (addr >> COLBITS) & (2**BANKBITS - 1)
+                row  = addr >> (COLBITS + BANKBITS)
+                if rows.get(bank) != row:
+                    rows[bank] = row
+                    yield p.cs_n.eq(0); yield p.ras_n.eq(0); yield p.cas_n.eq(1); yield p.we_n.eq(1)
+                    yield p.bank.eq(bank); yield p.address.eq(row); yield p.wrdata_en.eq(0); yield
+                yield p.cs_n.eq(0); yield p.ras_n.eq(1); yield p.cas_n.eq(0); yield p.we_n.eq(0)
+                yield p.bank.eq(bank); yield p.address.eq(col)
+                yield p.wrdata.eq(data); yield p.wrdata_mask.eq(mask); yield p.wrdata_en.eq(1); yield
+            yield p.cs_n.eq(1); yield; yield; yield
+            # level_sig counts every word not drained yet, including the one being assembled.
+            while (yield dut.level_sig):
+                yield
+            dropped[0] = (yield dut.dropped.status)
+            for _ in range(100):
+                yield
+            done[0] = True
+
+        @passive
+        def drain():
+            while True:
+                if (yield dut.source.valid) and (yield dut.source.ready):
+                    words.append((yield dut.source.record))
+                yield dut.source.ready.eq(int(rng.random() < ready_rate))
+                yield
+
+        run_simulation(dut, [drive(), drain()])
+        return words, dropped[0]
+
+    def test_pack_line(self):
+        # A run of 8 writes takes 3 words, and decodes back.
+        writes = [(0x123450 + i, 0x1000 + i, 0) for i in range(8)]
+        words, dropped = self.packed_capture(writes)
+        self.assertEqual(dropped, 0)
+        self.assertEqual(len(words), 3)
+        self.assertEqual(decode_records(words), writes)
+
+    def test_pack_disabled(self):
+        # pack=0: one word per write, in the unpacked layout.
+        writes = [(0x10 + i, i, 0) for i in range(5)]
+        words, dropped = self.packed_capture(writes, pack=0)
+        self.assertEqual(words, [a | (d << 24) | (m << 40) for a, d, m in writes])
+
+    def random_writes(self, rng, n):
+        writes, addr = [], 0
+        while sum(w is not None for w in writes) < n:
+            if rng.random() < 0.8:
+                addr = rng.randrange(2**24 - 64)
+            for _ in range(rng.randrange(1, 20)):
+                mask = 0 if rng.random() < 0.95 else rng.choice([1, 2])
+                writes.append((addr, rng.randrange(2**16), mask))
+                addr += 1
+                if rng.random() < 0.05:
+                    writes += [None]*rng.choice([1, 3, 63, 64, 65, 66, 67, 100])
+        return writes
+
+    def test_pack_random(self):
+        for seed in range(6):
+            writes = self.random_writes(random.Random(seed), 600)
+            for pack in [0, 1]:
+                words, dropped = self.packed_capture(writes, pack=pack, fifo_depth=1024, seed=seed)
+                self.assertEqual(dropped, 0)
+                self.assertEqual(decode_records(words), [w for w in writes if w is not None])
+
+    def check_overflow(self, pack, limit):
+        # Slow drain, so words get dropped: what is kept must be an exact subsequence of the writes
+        # (right data at the right address), and kept + dropped must be the total.
+        for seed in range(8):
+            writes = self.random_writes(random.Random(100 + seed), 800)
+            expect = [w for w in writes if w is not None]
+            words, dropped = self.packed_capture(writes, pack=pack, limit=limit,
+                ready_rate=0.04 if pack else 0.1, seed=seed)
+            got = decode_records(words)
+            self.assertGreater(dropped, 0)
+            self.assertEqual(len(got) + dropped, len(expect))
+            it = iter(expect)
+            self.assertTrue(all(w in it for w in got), "kept writes are not a subsequence")
+
+    def test_overflow_raw(self):
+        self.check_overflow(pack=0, limit=None)
+
+    def test_overflow_raw_limit(self):
+        self.check_overflow(pack=0, limit=24)
+
+    def test_overflow_packed(self):
+        self.check_overflow(pack=1, limit=None)
+
+    def test_overflow_packed_limit(self):
+        self.check_overflow(pack=1, limit=24)
 
 
 if __name__ == "__main__":
