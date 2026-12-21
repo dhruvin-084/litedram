@@ -29,6 +29,7 @@ assumptions so a mismatch fails loudly at elaboration.
 
 from migen import *
 from migen.genlib.fifo import SyncFIFOBuffered
+from migen.fhdl.specials import READ_FIRST
 
 from litex.gen import *
 
@@ -184,6 +185,73 @@ class _RunPacker(LiteXModule):
 
 # Write Capture ------------------------------------------------------------------------------------
 
+# Rewindable FIFO ---------------------------------------------------------------------------------
+
+class _RewindFIFO(Module):
+    """Block RAM FIFO whose reads can be undone.
+
+    Reads (`re`) advance a read pointer but do not free space; `commit` frees everything read so
+    far, `rewind` moves the read pointer back to the last commit so those records are read again.
+    A drain that writes records to a medium that can fail commits only once the write is known
+    good, and rewinds and retries on a failure: a failed write costs time, not records.
+
+    `level` = records held (written, not committed): it decides `writable`. `avail` = records that
+    can be read now. Same port names as SyncFIFOBuffered (first-word-fall-through `dout`).
+    """
+    def __init__(self, width, depth):
+        assert depth >= 2 and (depth & (depth - 1)) == 0, "_RewindFIFO: depth must be a power of 2"
+        n = log2_int(depth)
+        self.we       = Signal()
+        self.din      = Signal(width)
+        self.writable = Signal()
+        self.re       = Signal()
+        self.readable = Signal()
+        self.dout     = Signal(width)
+        self.level    = Signal(n + 1)
+        self.avail    = Signal(n + 1)
+        self.commit   = Signal()
+        self.rewind   = Signal()
+
+        # # #
+
+        mem   = Memory(width, depth)
+        wport = mem.get_port(write_capable=True)
+        rport = mem.get_port(async_read=False, mode=READ_FIRST)
+        self.specials += mem, wport, rport
+
+        wr      = Signal(n + 1) # Next slot to write.
+        wr_d    = Signal(n + 1) # wr one cycle late: a slot is readable only once its write has
+                                # landed (the read port is read-first).
+        rd      = Signal(n + 1) # Next slot to read.
+        cm      = Signal(n + 1) # Oldest slot not yet committed.
+        rd_next = Signal(n + 1)
+        do_we   = Signal()
+        do_re   = Signal()
+        self.comb += [
+            self.level.eq(wr - cm),
+            self.avail.eq(wr_d - rd),
+            self.writable.eq(self.level < depth),
+            self.readable.eq(self.avail != 0),
+            do_we.eq(self.we & self.writable),
+            do_re.eq(self.re & self.readable),
+            rd_next.eq(Mux(self.rewind, cm, rd + do_re)),
+            wport.adr.eq(wr[:n]),
+            wport.dat_w.eq(self.din),
+            wport.we.eq(do_we),
+            # The read port is addressed with the next read pointer, so dout is the head record
+            # on the cycle the pointer gets there.
+            rport.adr.eq(rd_next[:n]),
+            self.dout.eq(rport.dat_r),
+        ]
+        self.sync += [
+            wr.eq(wr + do_we),
+            wr_d.eq(wr),
+            rd.eq(rd_next),
+            If(self.commit & ~self.rewind, cm.eq(rd_next)),
+        ]
+
+# Write Capture ------------------------------------------------------------------------------------
+
 class LiteDRAMWriteCapture(LiteXModule):
     """Capture (word address, data, mask) of every WRITE on a DFI interface.
 
@@ -236,6 +304,12 @@ class LiteDRAMWriteCapture(LiteXModule):
         # write loss metadata. Enabled only when with_stream, so the CSR-drained path is unchanged.
         if with_stream:
             self.source = stream.Endpoint([("record", recbits)])
+            # Rewindable drain: while `hold` is set, records read from `source` stay in the FIFO
+            # (still using space) until `commit`; `rewind` makes the uncommitted ones readable again.
+            # With `hold` low every read is committed at once (a plain FIFO).
+            self.hold   = Signal()
+            self.commit = Signal()
+            self.rewind = Signal()
         self.level_sig    = Signal(max=fifo_depth + 4)
         self.dropped_sig  = Signal(32)
         self.overflow_sig = Signal()
@@ -315,7 +389,11 @@ class LiteDRAMWriteCapture(LiteXModule):
         # SyncFIFOBuffered reads its memory synchronously, so it maps to block RAM (a plain
         # SyncFIFO reads asynchronously and would be built from ~48k LUTs for this depth). One extra
         # cycle of read latency, which does not matter for a passive recorder.
-        fifo = ResetInserter()(SyncFIFOBuffered(_RunPacker.WIDTH if with_pack else recbits, fifo_depth))
+        fifo_width = _RunPacker.WIDTH if with_pack else recbits
+        if with_stream:
+            fifo = ResetInserter()(_RewindFIFO(fifo_width, fifo_depth))
+        else:
+            fifo = ResetInserter()(SyncFIFOBuffered(fifo_width, fifo_depth))
         self.submodules.fifo = fifo
         push = Signal()
         self.comb += [
@@ -353,7 +431,7 @@ class LiteDRAMWriteCapture(LiteXModule):
             ]
             head  = _RunPacker.expand(fifo.dout)
             # Words still in the pipeline count as waiting, so a drain cannot stop before them.
-            level = fifo.level + word_valid + packer.pending
+            level = (fifo.avail if with_stream else fifo.level) + word_valid + packer.pending
         else:
             self.comb += [
                 fifo.din.eq(Cat(s1_addr, s1_data, s1_mask)),
@@ -362,7 +440,7 @@ class LiteDRAMWriteCapture(LiteXModule):
                 drop_count.eq(1),
             ]
             head  = fifo.dout
-            level = fifo.level
+            level = fifo.avail if with_stream else fifo.level
 
         # Overflow: a push that could not be accepted. A sticky flag says "some record was lost";
         # the dropped counter says how many writes, so the loss is quantifiable from a stored capture.
@@ -400,6 +478,8 @@ class LiteDRAMWriteCapture(LiteXModule):
                 self.source.valid.eq(fifo.readable),
                 self.source.record.eq(head),
                 fifo.re.eq(self.source.valid & self.source.ready),
+                fifo.commit.eq(~self.hold | self.commit),
+                fifo.rewind.eq(self.hold & self.rewind),
             ]
         else:
             self.comb += fifo.re.eq(self.rd_next.re & fifo.readable)
