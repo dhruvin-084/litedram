@@ -215,13 +215,15 @@ class TestWriteCapture(unittest.TestCase):
         # SyncFIFOBuffered).
         self.assertLessEqual(len(recs), 65)
 
-    def packed_capture(self, writes, pack=1, fifo_depth=64, limit=None, ready_rate=1.0, seed=1):
+    def packed_capture(self, writes, pack=1, fifo_depth=64, limit=None, ready_rate=1.0, seed=1,
+        gap_markers=False, bursty=False):
         """Feed `writes` = [(addr, data, mask) or None (idle cycle)] one per cycle (opening rows as
         needed) while draining the stream with the given duty cycle. Returns (words, dropped)."""
         rng  = random.Random(seed)
         geom = GeomSettings(bankbits=BANKBITS, rowbits=ROWBITS, colbits=COLBITS)
         d    = dfi.Interface(addressbits=max(ROWBITS, COLBITS), bankbits=BANKBITS, nranks=1, databits=16, nphases=1)
-        dut  = LiteDRAMWriteCapture(d, geom, fifo_depth=fifo_depth, with_stream=True, with_pack=True)
+        dut  = LiteDRAMWriteCapture(d, geom, fifo_depth=fifo_depth, with_stream=True, with_pack=True,
+            with_gap_markers=gap_markers)
         words, dropped, done = [], [0], [False]
 
         def drive():
@@ -262,7 +264,11 @@ class TestWriteCapture(unittest.TestCase):
             while True:
                 if (yield dut.source.valid) and (yield dut.source.ready):
                     words.append((yield dut.source.record))
-                yield dut.source.ready.eq(int(rng.random() < ready_rate))
+                if bursty: # Long stalls, then full speed (like an SD write, then card busy).
+                    stall = (len(words) // 8) % 2 == 1 and rng.random() > ready_rate
+                    yield dut.source.ready.eq(int(not stall))
+                else:
+                    yield dut.source.ready.eq(int(rng.random() < ready_rate))
                 yield
 
         run_simulation(dut, [drive(), drain()])
@@ -328,6 +334,83 @@ class TestWriteCapture(unittest.TestCase):
 
     def test_overflow_packed_limit(self):
         self.check_overflow(pack=1, limit=24)
+
+    # Gap markers ----------------------------------------------------------------------------------
+
+    def check_gaps(self, writes, words, dropped):
+        """Every lost write is covered by GAP marker(s) at exactly the place it was lost: walk the
+        expected writes; a marker must stand wherever writes are missing, with the right count
+        and an address range that holds them, and nowhere else."""
+        expect = [w for w in writes if w is not None]
+        gaps   = []
+        got    = decode_records(words, gaps)
+        self.assertEqual(len(got) + dropped, len(expect))
+        markers = {}
+        for idx, lo, hi, count in gaps:
+            self.assertGreater(count, 0)
+            self.assertLessEqual(lo, hi)
+            markers.setdefault(idx, []).append((lo, hi, count))
+        e = 0
+        for k in range(len(got) + 1):
+            # Writes lost before kept write k.
+            lost = []
+            if k < len(got):
+                while expect[e] != got[k]:
+                    lost.append(expect[e]); e += 1
+                e += 1
+            else:
+                lost = expect[e:]
+            here = markers.pop(k, [])
+            if not lost:
+                self.assertEqual(here, [], f"GAP marker with no loss before write {k}")
+                continue
+            self.assertNotEqual(here, [], f"{len(lost)} writes lost before write {k} with no GAP marker")
+            total = sum(c for _, _, c in here)
+            if total < 1023:
+                self.assertEqual(total, len(lost))
+            lo = min(l for l, _, _ in here); hi = max(h for _, h, _ in here)
+            for a, _, _ in lost:
+                self.assertTrue(lo <= a <= hi, f"lost address 0x{a:x} outside GAP 0x{lo:x}..0x{hi:x}")
+        self.assertEqual(markers, {})
+        return gaps
+
+    def test_gap_markers(self):
+        for pack, limit in [(0, None), (1, None), (0, 24), (1, 24)]:
+            for seed in range(6):
+                writes = self.random_writes(random.Random(200 + seed), 800)
+                words, dropped = self.packed_capture(writes, pack=pack, limit=limit,
+                    ready_rate=0.04 if pack else 0.1, seed=seed, gap_markers=True)
+                self.assertGreater(dropped, 0)
+                self.assertGreater(len(self.check_gaps(writes, words, dropped)), 0)
+
+    def test_gap_markers_bursty(self):
+        # Long drain stalls, then full speed: few, large gaps.
+        for pack in [0, 1]:
+            for seed in range(6):
+                writes = self.random_writes(random.Random(300 + seed), 1500)
+                words, dropped = self.packed_capture(writes, pack=pack, limit=24, ready_rate=0.02,
+                    seed=seed, gap_markers=True, bursty=True)
+                self.assertGreater(dropped, 0)
+                self.check_gaps(writes, words, dropped)
+
+    def test_gap_count_saturates(self):
+        # One huge loss: the marker count saturates at 1023 (the dropped CSR stays exact).
+        writes = [(0x1000 + i, i & 0xffff, 0) for i in range(3000)]
+        words, dropped = self.packed_capture(writes, pack=0, limit=8, ready_rate=0.0005,
+            gap_markers=True)
+        gaps = self.check_gaps(writes, words, dropped)
+        self.assertGreater(dropped, 1023)
+        self.assertIn(1023, [c for _, _, _, c in gaps])
+
+    def test_no_gap_without_loss(self):
+        for seed in range(3):
+            writes = self.random_writes(random.Random(400 + seed), 600)
+            for pack in [0, 1]:
+                words, dropped = self.packed_capture(writes, pack=pack, fifo_depth=1024, seed=seed,
+                    gap_markers=True)
+                self.assertEqual(dropped, 0)
+                self.assertEqual([w for w in words if w >> 62 == 3], [])
+                self.assertEqual(decode_records(words), [w for w in writes if w is not None])
 
 
 if __name__ == "__main__":

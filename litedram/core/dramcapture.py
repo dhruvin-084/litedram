@@ -49,14 +49,31 @@ from litex.soc.interconnect import stream
 #
 # START/CONT only hold full (unmasked) writes. An 8-write run takes 3 words instead of 8. When a word
 # is dropped (FIFO full) the next one is never a CONT, so a loss cannot shift later addresses.
+#
+# With with_gap_markers, a loss is also marked in the stream itself, where it happened:
+#
+#   tag 3, GAP  : lo[0:24] hi[24:48] count[48:58] bits[58:62] = 0
+#                 `count` writes (saturating at 1023) were dropped here, all with word addresses in
+#                 lo..hi (inclusive). The words before the marker were stored before the loss, the
+#                 words after it after the loss.
+#
+# The marker is stored as soon as there is room again, ahead of any newer word (one more word can
+# be dropped while it waits, and is counted in the same marker). The `dropped` CSR stays exact.
 
 TAG_RAW   = 0
 TAG_START = 1
 TAG_CONT  = 2
+TAG_GAP   = 3
+GAP_COUNT_MAX = 2**10 - 1
 
-def decode_records(words):
+def decode_gap(w):
+    """GAP word -> (lo, hi, count)."""
+    return (w & 0xffffff, (w >> 24) & 0xffffff, (w >> 48) & 0x3ff)
+
+def decode_records(words, gaps=None):
     """Decode 64-bit capture words into a list of (addr, data, mask). Pad words (mask 0b11) are
-    skipped. Works for both unpacked and packed captures."""
+    skipped. Works for both unpacked and packed captures. GAP words are appended to `gaps` as
+    (index of the next write, lo, hi, count) when a list is given."""
     writes    = []
     next_addr = None
     for w in words:
@@ -79,6 +96,10 @@ def decode_records(words):
             for i in range(count):
                 writes.append((next_addr, (w >> (16*i)) & 0xffff, 0))
                 next_addr += 1
+        elif (w >> 58) & 0xf == 0:
+            next_addr = None
+            if gaps is not None:
+                gaps.append((len(writes),) + decode_gap(w))
         else:
             raise ValueError(f"unknown capture word tag: 0x{w:016x}")
     return writes
@@ -104,6 +125,7 @@ class _RunPacker(LiteXModule):
         self.out_word   = Signal(self.WIDTH)
         self.drop       = Signal()
         self.drop_count = Signal(2)
+        self.drop_addr  = Signal(24) # First write address of the dropped word.
         self.pending    = Signal() # A word is being assembled (not emitted yet).
 
         # # #
@@ -133,6 +155,8 @@ class _RunPacker(LiteXModule):
             self.drop.eq(emit & ~self.space),
             self.drop_count.eq(count),
         ]
+        word_addr = Signal(24)
+        self.comb += self.drop_addr.eq(word_addr)
         self.sync += [
             If(emit,
                 self.pending.eq(0),
@@ -154,6 +178,7 @@ class _RunPacker(LiteXModule):
                 ).Else(
                     self.pending.eq(1),
                     count.eq(1),
+                    word_addr.eq(self.in_addr),
                     If(follows & ~self.drop,
                         tag.eq(TAG_CONT),
                         payload.eq(self.in_data),
@@ -279,7 +304,8 @@ class LiteDRAMWriteCapture(LiteXModule):
     rd_lo, rd_hi : the record at the head of the FIFO (addr|data|mask packed, low/high 32 bits).
     rd_next  : pulse to drop the head and advance to the next record.
     """
-    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=16384, with_stream=False, with_pack=False):
+    def __init__(self, dfi, geom_settings, address_align=0, fifo_depth=16384, with_stream=False, with_pack=False,
+        with_gap_markers=False):
         bankbits = geom_settings.bankbits
         rowbits  = geom_settings.rowbits
         colbits  = geom_settings.colbits
@@ -295,6 +321,7 @@ class LiteDRAMWriteCapture(LiteXModule):
             assert (addrbits, databits, maskbits) == (24, 16, 2), "with_pack: 24-bit word address, 16-bit data only"
             assert fifo_depth < 2**16 - 4
             recbits = 64
+        assert with_pack or not with_gap_markers, "with_gap_markers needs with_pack"
         self.addrbits = addrbits
         self.databits = databits
         self.maskbits = maskbits
@@ -402,6 +429,7 @@ class LiteDRAMWriteCapture(LiteXModule):
         ]
         drop       = Signal()
         drop_count = Signal(2)
+        self.gaps_sig = Signal(32) # GAP words stored (with_gap_markers).
         if with_pack:
             self.packer = packer = _RunPacker()
             # `space` is registered and the packed word takes one more cycle to reach the FIFO, so it
@@ -409,6 +437,55 @@ class LiteDRAMWriteCapture(LiteXModule):
             margin = 4
             word_valid = Signal()
             word       = Signal(_RunPacker.WIDTH)
+            space      = Signal()
+            self.sync += space.eq(
+                ((fifo.level + margin) <= self.limit.storage) &
+                ((fifo.level + margin) <= fifo_depth))
+            gap_pending = Signal()
+            if with_gap_markers:
+                # Collect the losses into one GAP word, stored as soon as there is room (ahead of
+                # newer words: the packer sees no room until then, so its words count as lost too).
+                gap_lo    = Signal(24)
+                gap_hi    = Signal(24)
+                gap_count = Signal(10)
+                gap_write = Signal()
+                gaps      = Signal(32)
+                d_lo = packer.drop_addr
+                d_hi = packer.drop_addr + packer.drop_count - 1
+                self.comb += [
+                    packer.space.eq(space & ~gap_pending),
+                    gap_write.eq(gap_pending & space),
+                    self.gaps_sig.eq(gaps),
+                ]
+                self.sync += [
+                    If(gap_write,
+                        gaps.eq(gaps + 1),
+                        gap_pending.eq(drop),
+                        gap_lo.eq(d_lo),
+                        gap_hi.eq(d_hi),
+                        gap_count.eq(drop_count),
+                    ).Elif(drop,
+                        gap_pending.eq(1),
+                        If(~gap_pending | (d_lo < gap_lo), gap_lo.eq(d_lo)),
+                        If(~gap_pending | (d_hi > gap_hi), gap_hi.eq(d_hi)),
+                        If(~gap_pending,
+                            gap_count.eq(drop_count),
+                        ).Elif(gap_count + drop_count >= GAP_COUNT_MAX,
+                            gap_count.eq(GAP_COUNT_MAX),
+                        ).Else(
+                            gap_count.eq(gap_count + drop_count),
+                        ),
+                    ),
+                    If(self.control.fields.reset,
+                        gap_pending.eq(0),
+                        gaps.eq(0),
+                    ),
+                ]
+                gap_word = Cat(gap_lo, gap_hi, gap_count, C(TAG_GAP, 2))
+            else:
+                self.comb += packer.space.eq(space)
+                gap_write = 0
+                gap_word  = 0
             self.comb += [
                 packer.reset.eq(self.control.fields.reset),
                 packer.enable.eq(self.pack.storage),
@@ -423,15 +500,12 @@ class LiteDRAMWriteCapture(LiteXModule):
                 fifo.din.eq(word),
             ]
             self.sync += [
-                packer.space.eq(
-                    ((fifo.level + margin) <= self.limit.storage) &
-                    ((fifo.level + margin) <= fifo_depth)),
-                word_valid.eq(packer.out_valid & ~self.control.fields.reset),
-                word.eq(packer.out_word),
+                word_valid.eq((packer.out_valid | gap_write) & ~self.control.fields.reset),
+                word.eq(Mux(gap_write, gap_word, packer.out_word)),
             ]
             head  = _RunPacker.expand(fifo.dout)
             # Words still in the pipeline count as waiting, so a drain cannot stop before them.
-            level = (fifo.avail if with_stream else fifo.level) + word_valid + packer.pending
+            level = (fifo.avail if with_stream else fifo.level) + word_valid + packer.pending + gap_pending
         else:
             self.comb += [
                 fifo.din.eq(Cat(s1_addr, s1_data, s1_mask)),
